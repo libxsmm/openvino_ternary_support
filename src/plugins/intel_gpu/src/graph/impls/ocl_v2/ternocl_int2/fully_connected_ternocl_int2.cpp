@@ -71,6 +71,14 @@ bool bitcos_enabled() {
     return on;
 }
 
+// Sign-interleaved planes (TernOCL bitcos_interleave_signs, kernel -DSIGN_IL): within each
+// 16-column tile, sign word j of column n at tile_base + 16*j + n%16, so a sub-group's
+// sign gather hits a few cache lines instead of one per column.
+bool bitcos_sign_il() {
+    static const bool on = ov::util::getenv_bool("OV_TERNOCL_INT2_BITCOS_SIGN_IL", true);
+    return on;
+}
+
 struct BitcosHost {
     std::vector<uint32_t> buf;
     std::array<std::vector<uint32_t>, 3> sr;  // LS = 2, 4, 8
@@ -94,16 +102,30 @@ BitcosHost pack_bitcos(const uint8_t* src, size_t N, size_t K, int32_t zp) {
     });
     std::vector<uint32_t> off(N);
     size_t words = 0;
+    std::vector<size_t> tile_base(N / 16 + 1, 0);  // sign-interleaved: columns padded to the tile's longest stream + 2 rows
     for (size_t n = 0; n < N; ++n) {
         off[n] = static_cast<uint32_t>(words);
         words += (nnz[n] + 31) / 32;
         b.nnz += nnz[n];
+    }
+    const bool il = bitcos_sign_il();
+    if (il) {
+        for (size_t t = 0; t < N / 16; ++t) {
+            size_t w = 0;
+            for (size_t l = 0; l < 16; ++l)
+                w = std::max<size_t>(w, (nnz[16 * t + l] + 31) / 32);
+            tile_base[t + 1] = tile_base[t] + 16 * (w + 2);
+        }
+        words = tile_base[N / 16];
+        for (size_t n = 0; n < N; ++n)
+            off[n] = static_cast<uint32_t>(tile_base[n / 16] + n % 16);
     }
     OPENVINO_ASSERT(bw + N + words + kBitcosPad < (size_t{1} << 32), "[GPU] ternocl bitcos: layout exceeds 32-bit offsets");
     b.buf.assign(bw + N + words + kBitcosPad, 0u);
     std::copy(bmp.begin(), bmp.end(), b.buf.begin());
     std::copy(off.begin(), off.end(), b.buf.begin() + bw);
     uint32_t* signs = b.buf.data() + bw + N;
+    const size_t stride = il ? 16 : 1;
     ov::parallel_for(N, [&](size_t n) {
         uint32_t* sg = signs + off[n];
         uint32_t rank = 0;
@@ -112,7 +134,7 @@ BitcosHost pack_bitcos(const uint8_t* src, size_t N, size_t K, int32_t zp) {
             OPENVINO_ASSERT(code >= -1 && code <= 1, "[GPU] ternocl bitcos: weight code ", code, " is not ternary");
             if (code == 0)
                 continue;
-            sg[rank / 32] |= static_cast<uint32_t>(code < 0) << (rank % 32);
+            sg[stride * (rank / 32)] |= static_cast<uint32_t>(code < 0) << (rank % 32);
             ++rank;
         }
     });
@@ -347,14 +369,15 @@ GemvTile bitcos_tile(size_t K, size_t N, int sgm) {
         size_t k, n;
         GemvTile t[4];  // SGM 1, 2, 4, 8
     };
-    // Arc Pro B70, Bonsai 2 27B shapes, swept at M = 1 / 4 / 8 at z = 0.33 (SGM 2 uses the M = 4 tile).
+    // Arc Pro B70, Bonsai 2 27B shapes. SGM 1: post-scale + sign-interleaved GEMV swept at M = 1, z = 0.40;
+    // SGM 2..8: swept at M = 4 / 8 at z = 0.33 (SGM 2 uses the M = 4 tile).
     static const Entry discrete[] = {
-        {5120, 34816, {{16, 8, 0}, {64, 8, 0}, {64, 8, 0}, {128, 8, 0}}},
+        {5120, 34816, {{32, 8, 0}, {64, 8, 0}, {64, 8, 0}, {128, 8, 0}}},
         {17408, 5120, {{32, 4, 0}, {64, 4, 0}, {64, 4, 0}, {32, 8, 0}}},
-        {5120, 16384, {{32, 4, 0}, {64, 8, 0}, {64, 8, 0}, {128, 8, 0}}},
+        {5120, 16384, {{32, 2, 0}, {64, 8, 0}, {64, 8, 0}, {128, 8, 0}}},
         {6144, 5120, {{32, 4, 0}, {64, 4, 0}, {64, 4, 0}, {32, 8, 0}}},
-        {5120, 14336, {{64, 2, 0}, {64, 8, 0}, {64, 8, 0}, {128, 8, 0}}},
-        {5120, 248320, {{32, 4, 0}, {64, 8, 0}, {64, 8, 0}, {64, 8, 0}}},
+        {5120, 14336, {{32, 2, 0}, {64, 8, 0}, {64, 8, 0}, {128, 8, 0}}},
+        {5120, 248320, {{16, 4, 0}, {64, 8, 0}, {64, 8, 0}, {64, 8, 0}}},
     };
     const int i = sgm == 1 ? 0 : (sgm == 2 ? 1 : (sgm == 4 ? 2 : 3));
     for (const auto& e : discrete)
@@ -365,6 +388,15 @@ GemvTile bitcos_tile(size_t K, size_t N, int sgm) {
     while (t.ls > 1 && K % (64 * static_cast<size_t>(t.ls)) != 0)
         t.ls /= 2;
     return t;
+}
+
+// BITCOS GEMV bitmap prefetch distance in 64-k steps (0: off). B70, M = 1: +5% at K > 5120
+// (down, out_proj / o_proj), -1.4..+1.7% at K = 5120.
+int bitcos_pfd(size_t K, int sgm) {
+    int d = 0;
+    if (env_ints("OV_TERNOCL_INT2_BITCOS_PFD", &d, 1))
+        return d;
+    return sgm == 1 && K > 5120 ? 2 : 0;
 }
 
 // BITCOS M-tiled tile for M > 8: Arc Pro B70, Bonsai 2 27B shapes at z = 0.4,
@@ -575,11 +607,13 @@ protected:
         auto& l = _bitcos_launch[launch_class(M)];
         if (l.k)
             return l;
-        std::string opts = "-cl-std=CL3.0";
+        std::string opts = bitcos_sign_il() ? "-cl-std=CL3.0 -DSIGN_IL" : "-cl-std=CL3.0";
         if (M <= 8) {
             const int sgm = M == 1 ? 1 : (M == 2 ? 2 : (M <= 4 ? 4 : 8));
             l.g = bitcos_tile(_K, _N, sgm);
             opts += " -DSGM=" + std::to_string(sgm) + " -DNSG_N=" + std::to_string(l.g.wgn / 16) + " -DLS=" + std::to_string(l.g.ls);
+            if (const int pfd = bitcos_pfd(_K, sgm); pfd > 0)
+                opts += " -DPFD=" + std::to_string(pfd);
             l.k = make_kernel(*_engine, get_program(*_engine, kTernoclBitcosSource, opts + epi_opts()), "bitcos_fp16_upcvt_gemv");
         } else {
             l.t = bitcos_mt_tile(_K, _N, M);
