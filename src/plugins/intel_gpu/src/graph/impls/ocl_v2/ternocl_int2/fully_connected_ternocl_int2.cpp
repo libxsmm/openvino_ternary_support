@@ -243,6 +243,21 @@ GemvTile gemv_tile(size_t K, size_t N, bool integrated) {
         {6144, 5120, {16, 6, 1}},    // 27B out_proj / o_proj
         {5120, 14336, {32, 2, 1}},   // 27B qkv
         {5120, 248320, {16, 1, 1}},  // 27B lm_head
+        // Bonsai 1.7B / 4B, CAT-Q Qwen3 32B (Bonsai 1.7B also covers CAT-Q 1.7B)
+        {2048, 4096, {32, 8, 1}},
+        {2048, 2048, {32, 8, 1}},
+        {2048, 12288, {16, 2, 1}},
+        {6144, 2048, {16, 8, 1}},
+        {2048, 151680, {32, 1, 1}},
+        {2560, 6144, {32, 4, 1}},
+        {4096, 2560, {32, 8, 1}},
+        {2560, 19456, {64, 1, 1}},
+        {9728, 2560, {32, 8, 1}},
+        {2560, 151680, {32, 1, 1}},
+        {5120, 51200, {16, 1, 1}},
+        {25600, 5120, {16, 6, 1}},
+        {5120, 10240, {16, 8, 1}},
+        {8192, 5120, {32, 6, 1}},
     };
     // Arc 140V (Lunar Lake), M = 1, paced sweep.
     static const Entry igpu[] = {
@@ -252,6 +267,12 @@ GemvTile gemv_tile(size_t K, size_t N, bool integrated) {
         {6144, 5120, {64, 1, 2}},
         {5120, 14336, {16, 4, 2}},
         {5120, 248320, {32, 2, 2}},
+        // Bonsai 1.7B / 4B / 8B, CAT-Q Qwen3 32B (host on the E-cores, LS <= 8 checked).
+        {2048, 4096, {32, 2, 1}},   {2048, 2048, {16, 4, 1}},  {2048, 12288, {16, 1, 1}}, {6144, 2048, {32, 4, 1}},
+        {2048, 151680, {32, 4, 1}}, {2560, 6144, {16, 1, 1}},  {4096, 2560, {32, 2, 1}},  {2560, 19456, {16, 2, 1}},
+        {9728, 2560, {32, 2, 2}},   {2560, 151680, {32, 4, 1}}, {4096, 6144, {64, 1, 1}}, {4096, 4096, {32, 2, 1}},
+        {4096, 24576, {16, 2, 1}},  {12288, 4096, {32, 2, 1}}, {4096, 151680, {16, 1, 1}}, {5120, 10240, {16, 4, 1}},
+        {8192, 5120, {64, 1, 1}},   {5120, 51200, {16, 2, 1}}, {25600, 5120, {32, 1, 1}},
     };
     if (integrated) {
         for (const auto& e : igpu) {
@@ -361,10 +382,52 @@ MtTile int8_tile(size_t K, size_t N, size_t M) {
 }
 
 // BITCOS GEMV tile (wgn, ls; u unused), per SGM.
-GemvTile bitcos_tile(size_t K, size_t N, int sgm) {
+// BITCOS GEMV at M = 1 for the other ternary checkpoints: Arc Pro B70, swept per shape at each
+// model's zero density (Bonsai 1.7B / 4B / 8B, CAT-Q Qwen3 32B; Bonsai 1.7B covers CAT-Q 1.7B,
+// Bonsai 8B covers CAT-Q 8B). pfd: bitmap prefetch distance.
+struct BitcosM1 {
+    size_t k, n;
+    int wgn, ls, pfd;
+};
+const BitcosM1* bitcos_m1(size_t K, size_t N, bool integrated) {
+    static const BitcosM1 discrete[] = {
+        {4096, 6144, 32, 4, 2},   {4096, 4096, 32, 8, 0},  {4096, 24576, 32, 1, 2},  {12288, 4096, 16, 8, 0},
+        {4096, 151680, 64, 1, 2}, {2048, 4096, 32, 4, 2},  {2048, 2048, 32, 8, 2},   {2048, 12288, 32, 2, 2},
+        {6144, 2048, 32, 8, 2},   {2048, 151680, 128, 1, 2}, {2560, 6144, 32, 4, 2}, {4096, 2560, 16, 8, 2},
+        {2560, 19456, 128, 1, 2}, {9728, 2560, 16, 8, 2},  {2560, 151680, 64, 1, 2}, {5120, 51200, 32, 8, 0},
+        {25600, 5120, 32, 4, 2},  {5120, 10240, 32, 2, 2}, {8192, 5120, 32, 4, 2},
+    };
+    // Arc 140V (Lunar Lake), paced sweep, host on the E-cores; no prefetch (no gain there).
+    static const BitcosM1 igpu[] = {
+        {2048, 4096, 64, 1, 0},  {2048, 2048, 32, 4, 0},  {2048, 12288, 64, 2, 0},  {6144, 2048, 32, 4, 0},
+        {2048, 151680, 64, 1, 0}, {2560, 6144, 16, 4, 0}, {4096, 2560, 32, 2, 0},  {2560, 19456, 32, 2, 0},
+        {9728, 2560, 16, 2, 0},  {2560, 151680, 64, 1, 0}, {4096, 6144, 16, 1, 0}, {4096, 4096, 32, 4, 0},
+        {4096, 24576, 128, 1, 0}, {12288, 4096, 32, 2, 0}, {4096, 151680, 64, 1, 0}, {5120, 34816, 16, 4, 0},
+        {17408, 5120, 16, 1, 0}, {5120, 16384, 64, 1, 0}, {6144, 5120, 16, 1, 0},   {5120, 14336, 16, 4, 0},
+        {5120, 248320, 32, 2, 0}, {5120, 10240, 64, 4, 0}, {8192, 5120, 32, 8, 0},  {5120, 51200, 64, 2, 0},
+        {25600, 5120, 64, 8, 0},
+    };
+    if (integrated) {
+        for (const auto& e : igpu)
+            if (e.k == K && e.n == N)
+                return &e;
+        return nullptr;
+    }
+    for (const auto& e : discrete)
+        if (e.k == K && e.n == N)
+            return &e;
+    return nullptr;
+}
+
+GemvTile bitcos_tile(size_t K, size_t N, int sgm, bool integrated) {
     GemvTile t{0, 0, 0};
     if (env_ints("OV_TERNOCL_INT2_BITCOS_TILE", &t.wgn, 2))  // "wgn,ls" for sweeps
         return t;
+    if (integrated && sgm == 1) {
+        const BitcosM1* m = bitcos_m1(K, N, true);
+        t = m ? GemvTile{m->wgn, m->ls, 0} : GemvTile{32, 1, 0};
+        return t;
+    }
     struct Entry {
         size_t k, n;
         GemvTile t[4];  // SGM 1, 2, 4, 8
@@ -383,6 +446,8 @@ GemvTile bitcos_tile(size_t K, size_t N, int sgm) {
     for (const auto& e : discrete)
         if (e.k == K && e.n == N)
             t = e.t[i];
+    if (const BitcosM1* m = t.wgn == 0 && sgm == 1 ? bitcos_m1(K, N, false) : nullptr)
+        t = GemvTile{m->wgn, m->ls, 0};
     if (t.wgn == 0)
         t = N <= 8192 ? GemvTile{32, 8, 0} : GemvTile{64, 4, 0};
     while (t.ls > 1 && K % (64 * static_cast<size_t>(t.ls)) != 0)
@@ -391,11 +456,15 @@ GemvTile bitcos_tile(size_t K, size_t N, int sgm) {
 }
 
 // BITCOS GEMV bitmap prefetch distance in 64-k steps (0: off). B70, M = 1: +5% at K > 5120
-// (down, out_proj / o_proj), -1.4..+1.7% at K = 5120.
-int bitcos_pfd(size_t K, int sgm) {
+// (down, out_proj / o_proj), -1.4..+1.7% at K = 5120; the bitcos_m1 shapes carry their own.
+int bitcos_pfd(size_t K, size_t N, int sgm, bool integrated) {
     int d = 0;
     if (env_ints("OV_TERNOCL_INT2_BITCOS_PFD", &d, 1))
         return d;
+    if (integrated)
+        return 0;
+    if (const BitcosM1* m = sgm == 1 ? bitcos_m1(K, N, false) : nullptr)
+        return m->pfd;
     return sgm == 1 && K > 5120 ? 2 : 0;
 }
 
@@ -610,9 +679,9 @@ protected:
         std::string opts = bitcos_sign_il() ? "-cl-std=CL3.0 -DSIGN_IL" : "-cl-std=CL3.0";
         if (M <= 8) {
             const int sgm = M == 1 ? 1 : (M == 2 ? 2 : (M <= 4 ? 4 : 8));
-            l.g = bitcos_tile(_K, _N, sgm);
+            l.g = bitcos_tile(_K, _N, sgm, _integrated);
             opts += " -DSGM=" + std::to_string(sgm) + " -DNSG_N=" + std::to_string(l.g.wgn / 16) + " -DLS=" + std::to_string(l.g.ls);
-            if (const int pfd = bitcos_pfd(_K, sgm); pfd > 0)
+            if (const int pfd = bitcos_pfd(_K, _N, sgm, _integrated); pfd > 0)
                 opts += " -DPFD=" + std::to_string(pfd);
             l.k = make_kernel(*_engine, get_program(*_engine, kTernoclBitcosSource, opts + epi_opts()), "bitcos_fp16_upcvt_gemv");
         } else {
@@ -915,7 +984,7 @@ public:
                 };
                 own.bitcos = upload(bh.buf);
                 for (int sgm : {1, 2, 4, 8}) {
-                    const int ls = bitcos_tile(K, N, sgm).ls;
+                    const int ls = bitcos_tile(K, N, sgm, engine.get_device_info().dev_type == device_type::integrated_gpu).ls;
                     const size_t i = ls == 2 ? 0 : (ls == 4 ? 1 : 2);
                     if (ls > 1 && !own.bitcos_sr[i] && !bh.sr[i].empty())
                         own.bitcos_sr[i] = upload(bh.sr[i]);
