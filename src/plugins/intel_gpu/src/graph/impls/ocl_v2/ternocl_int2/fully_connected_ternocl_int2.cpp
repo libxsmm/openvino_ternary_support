@@ -79,6 +79,13 @@ bool bitcos_sign_il() {
     return on;
 }
 
+// Transposed SLM LUT (kernel -DLUT_T): on Xe2-LPG a gather of distinct entries within one 128 B
+// span is slow, which the default layout hits at z near 0 or 1; no gain on discrete Xe2.
+bool bitcos_lut_t(bool integrated) {
+    static const char* env = std::getenv("OV_TERNOCL_INT2_BITCOS_LUT_T");
+    return env ? std::atoi(env) != 0 : integrated;
+}
+
 struct BitcosHost {
     std::vector<uint32_t> buf;
     std::array<std::vector<uint32_t>, 3> sr;  // LS = 2, 4, 8
@@ -397,15 +404,15 @@ const BitcosM1* bitcos_m1(size_t K, size_t N, bool integrated) {
         {2560, 19456, 128, 1, 2}, {9728, 2560, 16, 8, 2},  {2560, 151680, 64, 1, 2}, {5120, 51200, 32, 8, 0},
         {25600, 5120, 32, 4, 2},  {5120, 10240, 32, 2, 2}, {8192, 5120, 32, 4, 2},
     };
-    // Arc 140V (Lunar Lake), paced sweep, host on the E-cores; no prefetch (no gain there).
+    // Arc 140V (Lunar Lake) with LUT_T, paced sweep, host on the E-cores; no prefetch (no gain there).
     static const BitcosM1 igpu[] = {
-        {2048, 4096, 64, 1, 0},  {2048, 2048, 32, 4, 0},  {2048, 12288, 64, 2, 0},  {6144, 2048, 32, 4, 0},
-        {2048, 151680, 64, 1, 0}, {2560, 6144, 16, 4, 0}, {4096, 2560, 32, 2, 0},  {2560, 19456, 32, 2, 0},
-        {9728, 2560, 16, 2, 0},  {2560, 151680, 64, 1, 0}, {4096, 6144, 16, 1, 0}, {4096, 4096, 32, 4, 0},
-        {4096, 24576, 128, 1, 0}, {12288, 4096, 32, 2, 0}, {4096, 151680, 64, 1, 0}, {5120, 34816, 16, 4, 0},
-        {17408, 5120, 16, 1, 0}, {5120, 16384, 64, 1, 0}, {6144, 5120, 16, 1, 0},   {5120, 14336, 16, 4, 0},
-        {5120, 248320, 32, 2, 0}, {5120, 10240, 64, 4, 0}, {8192, 5120, 32, 8, 0},  {5120, 51200, 64, 2, 0},
-        {25600, 5120, 64, 8, 0},
+        {2048, 4096, 128, 1, 0},  {2048, 2048, 32, 2, 0},   {2048, 12288, 32, 4, 0},  {6144, 2048, 32, 4, 0},
+        {2048, 151680, 128, 1, 0}, {2560, 6144, 16, 1, 0},  {4096, 2560, 32, 2, 0},   {2560, 19456, 64, 2, 0},
+        {9728, 2560, 32, 2, 0},   {2560, 151680, 128, 1, 0}, {4096, 6144, 128, 1, 0}, {4096, 4096, 16, 2, 0},
+        {4096, 24576, 128, 1, 0}, {12288, 4096, 32, 2, 0},  {4096, 151680, 128, 1, 0}, {5120, 34816, 64, 2, 0},
+        {17408, 5120, 32, 8, 0},  {5120, 16384, 128, 1, 0}, {6144, 5120, 32, 1, 0},   {5120, 14336, 32, 4, 0},
+        {5120, 248320, 128, 1, 0}, {5120, 10240, 64, 4, 0}, {8192, 5120, 16, 1, 0},   {5120, 51200, 64, 2, 0},
+        {25600, 5120, 32, 8, 0},
     };
     if (integrated) {
         for (const auto& e : igpu)
@@ -677,6 +684,8 @@ protected:
         if (l.k)
             return l;
         std::string opts = bitcos_sign_il() ? "-cl-std=CL3.0 -DSIGN_IL" : "-cl-std=CL3.0";
+        if (bitcos_lut_t(_integrated))
+            opts += " -DLUT_T";
         if (M <= 8) {
             const int sgm = M == 1 ? 1 : (M == 2 ? 2 : (M <= 4 ? 4 : 8));
             l.g = bitcos_tile(_K, _N, sgm, _integrated);
