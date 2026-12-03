@@ -462,6 +462,20 @@ GemvTile bitcos_tile(size_t K, size_t N, int sgm, bool integrated) {
     return t;
 }
 
+// OV_TERNOCL_INT2_BITCOS_XOPTS: extra defines for the M = 1 BITCOS GEMV (experimental TernOCL variants,
+// e.g. "-DLUT_HB -DU2 -DNPS -DSLM32 -DLB0 -DSGP -DW16"); with -DU2 a K slice must be a multiple of 128.
+const char* bitcos_xopts() {
+    static const char* e = std::getenv("OV_TERNOCL_INT2_BITCOS_XOPTS");
+    return e && *e ? e : nullptr;
+}
+GemvTile bitcos_gemv_tile(size_t K, size_t N, int sgm, bool integrated) {
+    GemvTile t = bitcos_tile(K, N, sgm, integrated);
+    if (sgm == 1 && bitcos_xopts() && std::string(bitcos_xopts()).find("-DU2") != std::string::npos)
+        while (t.ls > 1 && K % (128 * static_cast<size_t>(t.ls)) != 0)
+            t.ls /= 2;
+    return t;
+}
+
 // BITCOS GEMV bitmap prefetch distance in 64-k steps (0: off). B70, M = 1: +5% at K > 5120
 // (down, out_proj / o_proj), -1.4..+1.7% at K = 5120; the bitcos_m1 shapes carry their own.
 int bitcos_pfd(size_t K, size_t N, int sgm, bool integrated) {
@@ -688,10 +702,12 @@ protected:
             opts += " -DLUT_T";
         if (M <= 8) {
             const int sgm = M == 1 ? 1 : (M == 2 ? 2 : (M <= 4 ? 4 : 8));
-            l.g = bitcos_tile(_K, _N, sgm, _integrated);
+            l.g = bitcos_gemv_tile(_K, _N, sgm, _integrated);
             opts += " -DSGM=" + std::to_string(sgm) + " -DNSG_N=" + std::to_string(l.g.wgn / 16) + " -DLS=" + std::to_string(l.g.ls);
             if (const int pfd = bitcos_pfd(_K, _N, sgm, _integrated); pfd > 0)
                 opts += " -DPFD=" + std::to_string(pfd);
+            if (sgm == 1 && bitcos_xopts())
+                opts += std::string(" ") + bitcos_xopts();
             l.k = make_kernel(*_engine, get_program(*_engine, kTernoclBitcosSource, opts + epi_opts()), "bitcos_fp16_upcvt_gemv");
         } else {
             l.t = bitcos_mt_tile(_K, _N, M);
@@ -993,7 +1009,7 @@ public:
                 };
                 own.bitcos = upload(bh.buf);
                 for (int sgm : {1, 2, 4, 8}) {
-                    const int ls = bitcos_tile(K, N, sgm, engine.get_device_info().dev_type == device_type::integrated_gpu).ls;
+                    const int ls = bitcos_gemv_tile(K, N, sgm, engine.get_device_info().dev_type == device_type::integrated_gpu).ls;
                     const size_t i = ls == 2 ? 0 : (ls == 4 ? 1 : 2);
                     if (ls > 1 && !own.bitcos_sr[i] && !bh.sr[i].empty())
                         own.bitcos_sr[i] = upload(bh.sr[i]);
