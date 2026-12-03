@@ -54,6 +54,7 @@ def main():
     ap.add_argument("--out", dest="dst", required=True)
     ap.add_argument("--min-k", type=int, default=1024, help="skip tiny MatMuls")
     ap.add_argument("--skip-n", type=int, default=0, help="keep MatMuls with this N dense (non-ternary lm_head)")
+    ap.add_argument("--pad-n", type=int, default=16, help="zero-pad N to this multiple (ternocl kernels need N %% 16 == 0)")
     args = ap.parse_args()
 
     core = ov.Core()
@@ -81,6 +82,12 @@ def main():
         # whatever fed the MatMul before, the replacement has to keep that type
         orig_et = mm.input_value(1).get_element_type()
         w = to_f32(const)
+        n_out = n
+        if args.pad_n > 1 and n % args.pad_n:
+            # zero rows are code 0 with scale 0, so the padded columns compute exactly 0
+            n = -(-n // args.pad_n) * args.pad_n
+            w = np.concatenate([w, np.zeros((n - n_out, k), w.dtype)])
+            print(f"  padding N {n_out} -> {n} for {mm.get_friendly_name()}")
         codes, scale = ternary_quantize(w)
         total_in += w.size * 2
         del w
@@ -100,6 +107,15 @@ def main():
         flat = ops.reshape(deq, ops.constant(np.array([n, k], np.int64)), False)
         out = flat if orig_et == ov.Type.f16 else ops.convert(flat, orig_et)
         mm.input(1).replace_source_output(out.output(0))
+        if n != n_out:
+            consumers = list(mm.output(0).get_target_inputs())
+            names = mm.output(0).get_tensor().get_names()
+            sl = ops.slice(mm.output(0), np.array([0], np.int64), np.array([n_out], np.int64),
+                           np.array([1], np.int64), np.array([-1], np.int64))
+            for inp in consumers:
+                inp.replace_source_output(sl.output(0))
+            mm.output(0).get_tensor().set_names(set())
+            sl.output(0).get_tensor().set_names(names)
         if (i + 1) % 50 == 0:
             print(f"  {i + 1}/{len(targets)}")
             gc.collect()
